@@ -1,0 +1,15 @@
+# Personal runtime settings and logs (created locally, never commit)
+/settings.ini
+/logs/
+/.memsearch/
+
+# Build intermediates and scratch files
+/bin/
+/obj/
+/.vs/
+*.user
+*.pdb
+_*.png
+_*.txt
+_*.cjs
+_*.ps1
