@@ -50,10 +50,9 @@ namespace DshDictation
             _baseDir = baseDir;
             _settingsPath = Path.Combine(baseDir, "settings.ini");
             _settings = AppSettings.Load(_settingsPath);
-            if (!File.Exists(_settingsPath))
-            {
-                try { _settings.Save(_settingsPath); } catch { }
-            }
+            ApplyStartupSettingOnLaunch();
+            try { _settings.Save(_settingsPath); }
+            catch (Exception ex) { Logger.Write("保存 settings.ini 失败：" + ex.Message); }
 
             _iconIdle = AppIcons.CreateIdle(32);
             _iconRecording = AppIcons.CreateRecording(32);
@@ -62,7 +61,7 @@ namespace DshDictation
 
             _sink = new HotkeyWindow(this);
             _sink.EnsureHandle();
-            Logger.Write("启动 DSH 听写助手；快捷键=" + _settings.Hotkey.Display + "；已启用=" + _settings.Enabled);
+            Logger.Write("启动 DSH 听写助手；快捷键=" + _settings.Hotkey.Display + "；已启用=" + _settings.Enabled + "；开机自启动=" + (_settings.AutoStart ? "开启" : "关闭"));
             if (_settings.Enabled) RegisterCurrentHotkey();
 
             BuildMenu();
@@ -740,32 +739,75 @@ namespace DshDictation
                 if (File.Exists(link))
                 {
                     File.Delete(link);
-                    Logger.Write("已关闭开机自动启动");
-                    LogNotice("已关闭开机自动启动", "之后需要时可以从开始菜单或本文件夹打开听写助手。", ToolTipIcon.Info);
+                    _settings.AutoStart = false;
+                    SaveSettings();
+                    Logger.Write("已关闭开机自启动，已移除启动快捷方式：" + link);
+                    LogNotice("已关闭开机自启动", "之后需要时可以从开始菜单或本文件夹打开听写助手。", ToolTipIcon.Info);
                 }
                 else
                 {
-                    Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                    if (shellType == null) throw new InvalidOperationException("系统未提供 WScript.Shell。");
                     Directory.CreateDirectory(Path.GetDirectoryName(link));
-                    object shell = Activator.CreateInstance(shellType);
-                    object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
-                    Type shortcutType = shortcut.GetType();
-                    shortcutType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { Application.ExecutablePath });
-                    shortcutType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { _baseDir });
-                    shortcutType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "DSH 听写助手 - 快捷键触发 DSH 语音输入" });
-                    shortcutType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { Application.ExecutablePath + ",0" });
-                    shortcutType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-                    Logger.Write("已创建开机启动快捷方式：" + link);
-                    LogNotice("已开启开机自动启动", "以后登录 Windows 时会自动在托盘运行听写助手。", ToolTipIcon.Info);
+                    CreateStartupShortcut(link);
+                    _settings.AutoStart = true;
+                    SaveSettings();
+                    Logger.Write("已开启开机自启动，已创建启动快捷方式：" + link + " → " + Application.ExecutablePath);
+                    LogNotice("已开启开机自启动", "以后登录 Windows 时会自动在托盘运行听写助手。", ToolTipIcon.Info);
                 }
             }
             catch (Exception ex)
             {
-                Logger.Write("设置开机自动启动失败：" + ex.Message);
-                MessageBox.Show("设置开机自动启动失败：\n" + ex.Message, AppDisplayName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Logger.Write("设置开机自启动失败：" + ex.Message);
+                MessageBox.Show("设置开机自启动失败：\n" + ex.Message, AppDisplayName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             UpdateMenuState();
+        }
+
+        private void ApplyStartupSettingOnLaunch()
+        {
+            string link = StartupLinkPath;
+            try
+            {
+                if (_settings.AutoStart)
+                {
+                    // Recreate the shortcut on every launch so it always points at the current exe.
+                    Directory.CreateDirectory(Path.GetDirectoryName(link));
+                    CreateStartupShortcut(link);
+                    Logger.Write("开机自启动已开启，启动快捷方式：" + link + " → " + Application.ExecutablePath);
+                }
+                else if (File.Exists(link))
+                {
+                    File.Delete(link);
+                    Logger.Write("开机自启动已关闭，已移除旧的启动快捷方式：" + link);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("应用开机自启动设置失败：" + ex.Message);
+            }
+        }
+
+        private void CreateStartupShortcut(string link)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) throw new InvalidOperationException("系统未提供 WScript.Shell。");
+            object shell = null;
+            object shortcut = null;
+            try
+            {
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
+                Type shortcutType = shortcut.GetType();
+                shortcutType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { Application.ExecutablePath });
+                shortcutType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { _baseDir });
+                shortcutType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "DSH 听写助手 - 快捷键触发 DSH 语音输入" });
+                shortcutType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { Application.ExecutablePath + ",0" });
+                shortcutType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            finally
+            {
+                if (shortcut != null) { try { Marshal.FinalReleaseComObject(shortcut); } catch { } }
+                if (shell != null) { try { Marshal.FinalReleaseComObject(shell); } catch { } }
+            }
         }
 
         private void OpenDshFromTray()

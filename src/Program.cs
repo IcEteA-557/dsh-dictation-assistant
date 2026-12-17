@@ -131,6 +131,7 @@ namespace DshDictation
     {
         public HotkeyBinding Hotkey = HotkeyBinding.Default;
         public bool Enabled = true;
+        public bool AutoStart = true;
 
         public static AppSettings Load(string path)
         {
@@ -157,6 +158,12 @@ namespace DshDictation
                         bool on;
                         if (bool.TryParse(value, out on)) settings.Enabled = on;
                     }
+                    else if (name == "autostart")
+                    {
+                        bool on;
+                        if (bool.TryParse(value, out on)) settings.AutoStart = on;
+                        else Logger.Write("settings.ini 中的 AutoStart 无效，改用默认值（开启）：" + value);
+                    }
                 }
             }
             catch (Exception ex) { Logger.Write("读取 settings.ini 失败，使用默认设置：" + ex.Message); }
@@ -170,6 +177,7 @@ namespace DshDictation
             sb.AppendLine("# 通常不需要手工编辑：右键托盘图标即可修改。");
             sb.AppendLine("Hotkey=" + Hotkey.Display);
             sb.AppendLine("Enabled=" + (Enabled ? "true" : "false"));
+            sb.AppendLine("AutoStart=" + (AutoStart ? "true" : "false"));
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
     }
