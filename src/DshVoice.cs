@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -10,6 +11,7 @@ namespace DshDictation
     internal enum DshPhase
     {
         Closed,
+        Background,
         Unknown,
         Idle,
         Recording,
@@ -50,6 +52,7 @@ namespace DshDictation
                     case DshPhase.Transcribing: return "正在识别";
                     case DshPhase.Unavailable: return "语音输入不可用";
                     case DshPhase.Closed: return "DSH 未运行";
+                    case DshPhase.Background: return "DSH 已收纳到后台";
                     default: return "未识别到语音状态";
                 }
             }
@@ -82,28 +85,68 @@ namespace DshDictation
         {
             title = "";
             processId = 0;
-            Process[] processes;
-            try { processes = Process.GetProcessesByName("DeepSeek Harness"); }
-            catch { return IntPtr.Zero; }
-            foreach (Process p in processes)
+
+            // Process.MainWindowHandle only reports a visible window. When DSH's close button
+            // hides its window in the notification area, the HWND still exists: enumerate all
+            // top-level windows owned by DSH processes so a hidden or minimized window is found too.
+            HashSet<uint> dshProcessIds = new HashSet<uint>();
+            try
             {
-                try
+                foreach (Process p in Process.GetProcessesByName("DeepSeek Harness"))
                 {
-                    if (p.MainWindowHandle != IntPtr.Zero)
-                    {
-                        string t = p.MainWindowTitle;
-                        if (!string.IsNullOrEmpty(t) && t.EndsWith("DeepSeek Harness", StringComparison.OrdinalIgnoreCase))
-                        {
-                            title = t;
-                            processId = p.Id;
-                            return p.MainWindowHandle;
-                        }
-                    }
+                    try { dshProcessIds.Add((uint)p.Id); }
+                    finally { p.Dispose(); }
                 }
-                catch { }
-                finally { p.Dispose(); }
             }
-            return IntPtr.Zero;
+            catch { return IntPtr.Zero; }
+            if (dshProcessIds.Count == 0) return IntPtr.Zero;
+
+            IntPtr bestWindow = IntPtr.Zero;
+            string bestTitle = "";
+            uint bestProcessId = 0;
+            int bestScore = -1;
+            Native.EnumWindows(delegate(IntPtr h, IntPtr lParam)
+            {
+                uint ownerPid;
+                Native.GetWindowThreadProcessId(h, out ownerPid);
+                if (!dshProcessIds.Contains(ownerPid)) return true;
+
+                StringBuilder className = new StringBuilder(128);
+                if (Native.GetClassName(h, className, className.Capacity) <= 0) return true;
+                if (className.ToString() != "Chrome_WidgetWin_1") return true;
+
+                StringBuilder windowTitle = new StringBuilder(1024);
+                if (Native.GetWindowText(h, windowTitle, windowTitle.Capacity) <= 0) return true;
+                string t = windowTitle.ToString();
+                if (!t.EndsWith("DeepSeek Harness", StringComparison.OrdinalIgnoreCase)) return true;
+
+                // Prefer a visible, restored main window if more than one candidate exists.
+                int score = 1;
+                if (Native.IsWindowVisible(h)) score = Native.IsIconic(h) ? 2 : 3;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestWindow = h;
+                    bestTitle = t;
+                    bestProcessId = ownerPid;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (bestWindow != IntPtr.Zero)
+            {
+                title = bestTitle;
+                processId = (int)bestProcessId;
+            }
+            return bestWindow;
+        }
+
+        /// <summary>True when DSH is hidden in the notification area or minimized.</summary>
+        public static bool IsHiddenOrMinimized(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try { return !Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd); }
+            catch { return false; }
         }
 
         public static DshSnapshot Read(IntPtr hwnd)
@@ -113,7 +156,7 @@ namespace DshDictation
             if (hwnd == IntPtr.Zero) { s.Phase = DshPhase.Closed; return s; }
             try
             {
-                s.IsForeground = Native.GetForegroundWindow() == hwnd;
+                s.IsForeground = IsForegroundFor(hwnd);
                 AutomationElement root = AutomationElement.FromHandle(hwnd);
                 try { s.Title = root.Current.Name ?? ""; } catch { s.Title = ""; }
                 if (root == null) { s.Phase = DshPhase.Closed; return s; }
@@ -255,14 +298,232 @@ namespace DshDictation
             }
         }
 
+        /// <summary>
+        /// True when DSH (or a Chromium child window inside it) owns the foreground.
+        /// Electron may report a Chrome_RenderWidgetHostHWND as the active window.
+        /// </summary>
+        public static bool IsForegroundFor(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            return fg == hwnd || Native.GetAncestor(fg, Native.GA_ROOT) == hwnd;
+        }
+
+        private static bool InvokeTrayElement(AutomationElement element, string action)
+        {
+            if (element == null) return false;
+            try
+            {
+                object pattern;
+                if (!element.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return false;
+                ((InvokePattern)pattern).Invoke();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Write(action + "失败：" + ex.Message);
+                return false;
+            }
+        }
+
+        private static AutomationElement FindHiddenIconsToggle(out AutomationElement taskbar)
+        {
+            taskbar = null;
+            try
+            {
+                AutomationElementCollection tops = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+                for (int i = 0; i < tops.Count; i++)
+                {
+                    AutomationElement top = tops[i];
+                    string cls;
+                    try { cls = top.Current.ClassName ?? ""; }
+                    catch { continue; }
+                    if (cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd") continue;
+                    AutomationElementCollection buttons = top.FindAll(TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                            new PropertyCondition(AutomationElement.AutomationIdProperty, "SystemTrayIcon")));
+                    for (int j = 0; j < buttons.Count; j++)
+                    {
+                        string name;
+                        try { name = buttons[j].Current.Name ?? ""; }
+                        catch { continue; }
+                        if (name == "显示隐藏的图标" ||
+                            name.IndexOf("隐藏的图标", StringComparison.Ordinal) >= 0 ||
+                            name.IndexOf("Show hidden icons", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.IndexOf("hidden icons", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            taskbar = top;
+                            return buttons[j];
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { Logger.Write("查找任务栏隐藏图标按钮失败：" + ex.Message); }
+            return null;
+        }
+
+        private static AutomationElement FindOverflowWindow()
+        {
+            try
+            {
+                AutomationElementCollection tops = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+                for (int i = 0; i < tops.Count; i++)
+                {
+                    string cls;
+                    try { cls = tops[i].Current.ClassName ?? ""; }
+                    catch { continue; }
+                    if (cls.IndexOf("Overflow", StringComparison.OrdinalIgnoreCase) >= 0) return tops[i];
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static AutomationElement FindDshTrayIcon(AutomationElement container)
+        {
+            if (container == null) return null;
+            try
+            {
+                AutomationElementCollection buttons = container.FindAll(TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                        new PropertyCondition(AutomationElement.AutomationIdProperty, "NotifyItemIcon")));
+                for (int i = 0; i < buttons.Count; i++)
+                {
+                    string name;
+                    try { name = buttons[i].Current.Name ?? ""; }
+                    catch { continue; }
+                    // DSH's Windows tray tooltip is " DeepSeek Harness" (brand name in every locale).
+                    if (name.IndexOf("DeepSeek Harness", StringComparison.OrdinalIgnoreCase) >= 0) return buttons[i];
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// DSH hides its Electron window to the notification area on close. Native ShowWindow only
+        /// reveals the last painted surface; Chromium still considers the page hidden, so its voice
+        /// capture never starts. Invoke DSH's own tray button instead: Electron then calls
+        /// show()+focus(), repaints the window and makes the composer usable again.
+        /// </summary>
+        private static bool WakeFromTrayUsingUia(IntPtr hwnd)
+        {
+            try
+            {
+                AutomationElement taskbar;
+                AutomationElement toggle = FindHiddenIconsToggle(out taskbar);
+
+                // If the user configured tray icons to stay visible, the DSH icon is directly in
+                // the taskbar and needs no overflow flyout.
+                AutomationElement direct = FindDshTrayIcon(taskbar);
+                if (direct != null && InvokeTrayElement(direct, "点击 DSH 托盘图标"))
+                {
+                    Logger.Write("已通过常驻任务栏的 DSH 托盘图标唤出窗口");
+                    return WaitForWindowAfterTrayInvoke(hwnd);
+                }
+
+                AutomationElement overflow = FindOverflowWindow();
+                if (overflow == null)
+                {
+                    if (toggle == null) { Logger.Write("找不到任务栏的“显示隐藏的图标”按钮"); return false; }
+                    if (!InvokeTrayElement(toggle, "打开隐藏图标面板")) return false;
+                    for (int i = 0; i < 16 && overflow == null; i++)
+                    {
+                        Thread.Sleep(70);
+                        overflow = FindOverflowWindow();
+                    }
+                }
+                if (overflow == null) { Logger.Write("隐藏图标面板没有打开"); return false; }
+
+                AutomationElement dshIcon = null;
+                for (int i = 0; i < 12 && dshIcon == null; i++)
+                {
+                    dshIcon = FindDshTrayIcon(overflow);
+                    if (dshIcon == null) Thread.Sleep(70);
+                }
+                if (dshIcon == null)
+                {
+                    Logger.Write("隐藏图标面板里没有找到 DeepSeek Harness 托盘图标");
+                    CloseOverflowIfOpen();
+                    return false;
+                }
+
+                bool invoked = InvokeTrayElement(dshIcon, "点击 DSH 托盘图标");
+                if (!invoked)
+                {
+                    CloseOverflowIfOpen();
+                    return false;
+                }
+                Logger.Write("已调用 DSH 托盘图标，等待其自身的显示与聚焦处理");
+                bool ready = WaitForWindowAfterTrayInvoke(hwnd);
+                CloseOverflowIfOpen();
+                return ready;
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("通过托盘图标唤出 DSH 失败：" + ex.Message);
+                CloseOverflowIfOpen();
+                return false;
+            }
+        }
+
+        private static bool WaitForWindowAfterTrayInvoke(IntPtr hwnd)
+        {
+            for (int i = 0; i < 45; i++)
+            {
+                if (Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd) && IsForegroundFor(hwnd)) return true;
+                Thread.Sleep(70);
+            }
+            return Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd);
+        }
+
+        private static void CloseOverflowIfOpen()
+        {
+            try
+            {
+                // Programmatic UIA invocation leaves the flyout open, so close it again. Check
+                // first: toggling blindly when it already auto-closed would reopen it.
+                if (FindOverflowWindow() == null) return;
+                AutomationElement taskbar;
+                AutomationElement toggle = FindHiddenIconsToggle(out taskbar);
+                if (toggle != null) InvokeTrayElement(toggle, "收起隐藏图标面板");
+            }
+            catch { }
+        }
+
         public static bool BringToFront(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return false;
-            if (Native.GetForegroundWindow() == hwnd) return true;
+            // After closing to the tray, Windows can briefly keep reporting the now-hidden
+            // window (or its render child) as foreground. Only accept foreground ownership when
+            // the window is actually visible and restored.
+            if (IsForegroundFor(hwnd) && Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd)) return true;
             try
             {
-                if (Native.IsIconic(hwnd)) Native.ShowWindow(hwnd, Native.SW_RESTORE);
-                else Native.ShowWindow(hwnd, Native.SW_SHOW);
+                if (!Native.IsWindowVisible(hwnd))
+                {
+                    if (WakeFromTrayUsingUia(hwnd) && IsForegroundFor(hwnd)) return true;
+                    // Fallback for unusual shells: make the native window visible, then try the
+                    // normal foreground activation below.
+                    Native.ShowWindowAsync(hwnd, Native.SW_SHOWNORMAL);
+                    for (int i = 0; i < 40; i++)
+                    {
+                        Thread.Sleep(50);
+                        if (Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd)) break;
+                    }
+                }
+                else if (Native.IsIconic(hwnd))
+                {
+                    Native.ShowWindowAsync(hwnd, Native.SW_RESTORE);
+                    for (int i = 0; i < 40; i++)
+                    {
+                        Thread.Sleep(50);
+                        if (!Native.IsIconic(hwnd)) break;
+                    }
+                }
 
                 uint ignoredPid;
                 IntPtr fg = Native.GetForegroundWindow();
@@ -285,12 +546,12 @@ namespace DshDictation
                 }
                 for (int i = 0; i < 12; i++)
                 {
-                    if (Native.GetForegroundWindow() == hwnd) return true;
+                    if (IsForegroundFor(hwnd)) return true;
                     Thread.Sleep(35);
                 }
             }
             catch (Exception ex) { Logger.Write("激活 DSH 窗口失败：" + ex.Message); }
-            return Native.GetForegroundWindow() == hwnd;
+            return IsForegroundFor(hwnd);
         }
     }
 }

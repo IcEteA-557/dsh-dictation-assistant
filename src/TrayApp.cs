@@ -222,6 +222,10 @@ namespace DshDictation
                         icon = _iconIdle; label = "待命";
                         tip = "已就绪。按 " + _settings.Hotkey.Display + " 开始听写。";
                         break;
+                    case DshPhase.Background:
+                        icon = _iconIdle; label = "后台待命";
+                        tip = "DSH 已收纳到后台或最小化。按 " + _settings.Hotkey.Display + " 会自动唤出 DSH 并开始听写。";
+                        break;
                     case DshPhase.Recording:
                         icon = _iconRecording; label = "正在录音";
                         tip = "正在听写。再按 " + _settings.Hotkey.Display + " 停止并识别。";
@@ -277,6 +281,7 @@ namespace DshDictation
             }
             switch (_lastPhase)
             {
+                case DshPhase.Background: _toggleItem.Text = "● 唤出 DSH 并开始听写"; break;
                 case DshPhase.Recording: _toggleItem.Text = "■ 停止并识别"; break;
                 case DshPhase.Feedback: _toggleItem.Text = "● 重新录音"; break;
                 case DshPhase.Pending: _toggleItem.Text = "插入识别文字"; break;
@@ -360,6 +365,7 @@ namespace DshDictation
                     int pid;
                     IntPtr hwnd = DshVoice.FindDshWindow(out title, out pid);
                     if (hwnd == IntPtr.Zero) phase = DshPhase.Closed;
+                    else if (DshVoice.IsHiddenOrMinimized(hwnd)) phase = DshPhase.Background;
                     else phase = DshVoice.Read(hwnd).Phase;
                 }
                 catch { phase = DshPhase.Unknown; }
@@ -388,24 +394,38 @@ namespace DshDictation
                 return;
             }
 
-            DshSnapshot snap = DshVoice.Read(hwnd);
+            bool wasHidden = !Native.IsWindowVisible(hwnd);
+            bool wasMinimized = Native.IsIconic(hwnd);
+            DshSnapshot snap = null;
+            if (wasHidden || wasMinimized || !DshVoice.IsForegroundFor(hwnd))
+            {
+                if (wasHidden) Logger.Write("检测到 DSH 已收纳在后台（PID=" + pid + "），正在唤出");
+                else if (wasMinimized) Logger.Write("检测到 DSH 已最小化（PID=" + pid + "），正在唤出");
+                else Logger.Write("DSH 不在前台，正在切到前台");
+                bool front = DshVoice.BringToFront(hwnd);
+                Logger.Write("将 DSH 切到前台：" + front);
+                if (front)
+                {
+                    // A hidden Electron window can take a moment to repaint and expose its UIA tree.
+                    snap = WaitForDshReady(hwnd, wasHidden || wasMinimized ? 4000 : 2200);
+                }
+            }
+            if (snap == null) snap = DshVoice.Read(hwnd);
             if (snap.Phase == DshPhase.Unknown || snap.Phase == DshPhase.Closed)
             {
                 Thread.Sleep(180);
                 snap = DshVoice.Read(hwnd);
             }
 
-            if (!snap.IsForeground && snap.Phase != DshPhase.Closed)
+            if (!snap.IsForeground)
             {
-                bool front = DshVoice.BringToFront(hwnd);
-                Logger.Write("将 DSH 切到前台：" + front);
-                if (front)
+                if (snap.Phase != DshPhase.Closed)
                 {
-                    Thread.Sleep(180);
-                    snap = DshVoice.Read(hwnd);
+                    bool front = DshVoice.BringToFront(hwnd);
+                    Logger.Write("再次将 DSH 切到前台：" + front);
+                    if (front) snap = WaitForDshReady(hwnd, 2200);
                 }
             }
-
             if (!snap.IsForeground)
             {
                 PostUi(delegate
@@ -445,6 +465,19 @@ namespace DshDictation
                     PostUi(delegate { LogNotice("没有找到 DSH 的语音按钮", "请确认当前窗口是 DeepSeek Harness 的主对话界面，并且语音输入功能已开启。", ToolTipIcon.Warning); });
                     break;
             }
+        }
+
+        private DshSnapshot WaitForDshReady(IntPtr hwnd, int timeoutMs)
+        {
+            DshSnapshot last = null;
+            DateTime begin = DateTime.UtcNow;
+            while (!_exiting && (DateTime.UtcNow - begin).TotalMilliseconds < timeoutMs)
+            {
+                last = DshVoice.Read(hwnd);
+                if (last.IsForeground && last.Phase != DshPhase.Closed && last.Phase != DshPhase.Unknown) return last;
+                Thread.Sleep(120);
+            }
+            return last ?? DshVoice.Read(hwnd);
         }
 
         private void StartDictation(IntPtr hwnd, DshSnapshot snap, bool retry)
