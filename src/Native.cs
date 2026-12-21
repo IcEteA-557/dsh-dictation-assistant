@@ -11,6 +11,7 @@ namespace DshDictation
         public const int SW_RESTORE = 9;
         public const int SW_SHOW = 5;
         public const int SW_SHOWNORMAL = 1;
+        public const int SW_SHOWMAXIMIZED = 3;
         public const uint MOD_NOREPEAT = 0x4000;
         public const uint InputKeyboard = 0x00000001;
 
@@ -101,6 +102,10 @@ namespace DshDictation
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsZoomed(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]

@@ -505,14 +505,22 @@ namespace DshDictation
             {
                 if (!Native.IsWindowVisible(hwnd))
                 {
-                    if (WakeFromTrayUsingUia(hwnd) && IsForegroundFor(hwnd)) return true;
-                    // Fallback for unusual shells: make the native window visible, then try the
-                    // normal foreground activation below.
-                    Native.ShowWindowAsync(hwnd, Native.SW_SHOWNORMAL);
-                    for (int i = 0; i < 40; i++)
+                    bool wokeByDsh = WakeFromTrayUsingUia(hwnd);
+                    if (wokeByDsh && IsForegroundFor(hwnd)) return true;
+                    if (!wokeByDsh)
                     {
-                        Thread.Sleep(50);
-                        if (Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd)) break;
+                        // Fallback for unusual shells: make the native window visible in the
+                        // placement it already had. Do not use SW_SHOWNORMAL here: calling it
+                        // on a hidden maximized window un-maximizes it. Closing the tray flyout
+                        // can briefly move foreground to the taskbar, so also never run this
+                        // fallback after DSH has already restored its own window.
+                        Native.ShowWindowAsync(hwnd, Native.IsZoomed(hwnd)
+                            ? Native.SW_SHOWMAXIMIZED : Native.SW_SHOWNORMAL);
+                        for (int i = 0; i < 40; i++)
+                        {
+                            Thread.Sleep(50);
+                            if (Native.IsWindowVisible(hwnd) && !Native.IsIconic(hwnd)) break;
+                        }
                     }
                 }
                 else if (Native.IsIconic(hwnd))
