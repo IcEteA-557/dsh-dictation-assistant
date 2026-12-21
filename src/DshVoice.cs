@@ -47,7 +47,7 @@ namespace DshDictation
                 {
                     case DshPhase.Idle: return "空闲";
                     case DshPhase.Recording: return "正在录音";
-                    case DshPhase.Feedback: return "等待处理识别结果";
+                    case DshPhase.Feedback: return "上一轮未识别到文字";
                     case DshPhase.Pending: return "文字已识别，待插入";
                     case DshPhase.Transcribing: return "正在识别";
                     case DshPhase.Unavailable: return "语音输入不可用";

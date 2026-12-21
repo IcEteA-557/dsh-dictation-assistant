@@ -235,7 +235,7 @@ namespace DshDictation
                         tip = "DSH 正在识别刚才的录音，请稍候。";
                         break;
                     case DshPhase.Feedback:
-                        icon = _iconAttention; label = "等待处理";
+                        icon = _iconAttention; label = "上一轮未识别到文字";
                         tip = "DSH 没有插入文字。按 " + _settings.Hotkey.Display + " 可重新录音，或查看 DSH 内的提示。";
                         break;
                     case DshPhase.Pending:
